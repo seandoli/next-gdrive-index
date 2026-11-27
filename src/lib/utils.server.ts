@@ -9,11 +9,27 @@ import { Schema_ServiceAccount } from "~/types/schema";
 class EncryptionService {
   private key: string;
   private delimiter = ";";
+  // Cache derived AES keys (promise-based, so concurrent calls share one derivation).
+  private keyCache = new Map<string, Promise<CryptoKey>>();
   constructor() {
     if (!process.env.ENCRYPTION_KEY) {
       throw new Error("ENCRYPTION_KEY is required in the environment variables.");
     }
     this.key = process.env.ENCRYPTION_KEY;
+  }
+
+  private getCryptoKey(secret: string): Promise<CryptoKey> {
+    let cached = this.keyCache.get(secret);
+    if (!cached) {
+      cached = (async () => {
+        const keyhash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(secret));
+        return crypto.subtle.importKey("raw", keyhash, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+      })();
+      this.keyCache.set(secret, cached);
+      // Don't cache key on error
+      cached.catch(() => this.keyCache.delete(secret));
+    }
+    return cached;
   }
 
   async encrypt(data: string, forceKey?: string): Promise<string> {
@@ -22,10 +38,8 @@ class EncryptionService {
 
       const iv = crypto.getRandomValues(new Uint8Array(12));
       const alg = { name: "AES-GCM", iv };
-      const keyhash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(forceKey ?? this.key));
-
       const encodedData = new TextEncoder().encode(data);
-      const secretKey = await crypto.subtle.importKey("raw", keyhash, alg, false, ["encrypt"]);
+      const secretKey = await this.getCryptoKey(forceKey ?? this.key);
 
       const encryptedData = await crypto.subtle.encrypt(alg, secretKey, encodedData);
 
@@ -45,9 +59,7 @@ class EncryptionService {
       if (!cipherText || !iv) throw new Error("Invalid hash format.");
 
       const alg = { name: "AES-GCM", iv: new Uint8Array(Buffer.from(iv, "hex")) };
-      const keyhash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(forceKey ?? this.key));
-
-      const secretKey = await crypto.subtle.importKey("raw", keyhash, alg, false, ["decrypt"]);
+      const secretKey = await this.getCryptoKey(forceKey ?? this.key);
 
       const decryptedData = await crypto.subtle.decrypt(alg, secretKey, new Uint8Array(Buffer.from(cipherText, "hex")));
 
